@@ -39,7 +39,9 @@ function fingerprint(t: Transaction, signed: number, counterparty?: string, desc
 }
 
 export function simplifyTransaction(t: Transaction): SimpleTransaction {
-  const signed = Number(t.transaction_amount.amount) * (t.credit_debit_indicator === "DBIT" ? -1 : 1);
+  // The indicator carries the sign. Most banks send a positive amount, but some (Trade Republic) send debits
+  // already negative, which multiplied by -1 would turn every expense into income.
+  const signed = Math.abs(Number(t.transaction_amount.amount)) * (t.credit_debit_indicator === "DBIT" ? -1 : 1);
   const counterparty = (t.credit_debit_indicator === "DBIT" ? t.creditor?.name : t.debtor?.name) || undefined;
   const description = [t.remittance_information?.join(" "), t.bank_transaction_code?.description, t.note].find((s) => s && s.trim()) || undefined;
   const other = t.credit_debit_indicator === "DBIT" ? t.creditor_account : t.debtor_account;

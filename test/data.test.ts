@@ -33,6 +33,18 @@ test("credits are positive and take the debtor", () => {
   assert.equal(t.description, undefined);
 });
 
+test("a debit the bank already sends as negative stays negative", () => {
+  // Trade Republic sends "-70.000000" together with DBIT.
+  const t = simplifyTransaction({
+    entry_reference: "tr-1",
+    transaction_amount: { amount: "-70.000000", currency: "EUR" },
+    credit_debit_indicator: "DBIT",
+    status: "BOOK",
+    booking_date: "2026-10-20",
+  });
+  assert.equal(t.amount, -70);
+});
+
 test("booked prefers CLBD, then ITBD; available is XPCD", () => {
   const b = simplifyBalances([
     { balance_type: "XPCD", balance_amount: { amount: "1500.00", currency: "DKK" } },
