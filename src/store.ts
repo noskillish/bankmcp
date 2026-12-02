@@ -153,6 +153,22 @@ function parse(text: string): StoreData {
   return { ...empty(), ...parsed, oauth: { ...empty().oauth, ...(parsed.oauth ?? {}) } };
 }
 
+/**
+ * On Windows a file that another process has open for a moment (a reader, a virus scanner) can refuse to be
+ * replaced or opened. It passes within milliseconds, so those errors are tried again a few times before they count.
+ */
+function patiently<T>(fn: () => T): T {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return fn();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || attempt >= 5 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
+      sleep(20 * attempt);
+    }
+  }
+}
+
 /** What this process writes into a lock file it takes, so it only ever releases its own. */
 const lockToken = `${process.pid} ${randomBytes(8).toString("hex")}`;
 
@@ -280,7 +296,7 @@ export class Store {
     const stamp = stampOf(this.path);
     if (stamp === undefined || (!forWrite && stamp === this.stamp)) return;
     try {
-      this.current = parse(readFileSync(this.path, "utf8"));
+      this.current = parse(patiently(() => readFileSync(this.path, "utf8")));
       this.stamp = stamp;
       this.unreadable = undefined;
     } catch (err) {
@@ -295,7 +311,7 @@ export class Store {
     try {
       mkdirSync(dirname(this.path), { recursive: true });
       writeNew(tmp, JSON.stringify(this.current, null, 2), this.path);
-      renameSync(tmp, this.path);
+      patiently(() => renameSync(tmp, this.path));
       this.stamp = stampOf(this.path);
     } catch (err) {
       rmSync(tmp, { force: true });
