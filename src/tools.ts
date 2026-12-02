@@ -93,7 +93,15 @@ async function withAccount<T>(ref: string, fn: (a: StoredAccount) => Promise<T>)
     const bank = store().data.sessions[account.session_id]?.bank.name ?? "The bank";
     if (err.rateLimited) throw new ToolError(rateLimitMessage(bank, err));
     const lost = await sessionLost(account.session_id, err);
-    if (!lost) throw err;
+    if (!lost) {
+      // Refused, yet the consent stands. Said without the body, which can carry the bank's own text.
+      if (err.status === 401 || err.status === 403 || err.status === 410) {
+        throw new ToolError(
+          `${bank} refused the request (${err.summary}), although Enable Banking still lists the consent as valid. Try again later. If it keeps happening the bank may have withdrawn the access on its side; start_consent for that bank renews it.`,
+        );
+      }
+      throw err;
+    }
     setStatus(lost);
     throw new ToolError(`The bank consent for ${bank} is no longer valid (${err.summary}, session ${lost}). Run start_consent for that bank again; the account keeps its label and watches.`);
   }
@@ -271,7 +279,12 @@ function registerAttestation(server: McpServer): void {
       let sufficient: boolean | null = null;
       if (min_balance !== undefined) {
         // One balance read, the same call get_balances makes. Only the comparison leaves this function.
-        const balances = await withAccount(account.uid, async (a) => simplifyBalances(await eb.getBalances(a.uid)));
+        // The caller is a third party. It learns that the bank could not be read, never why: not the bank's own
+        // words, and not the advice meant for the owner (reconnect the bank, activate the application).
+        const balances = await withAccount(account.uid, async (a) => simplifyBalances(await eb.getBalances(a.uid))).catch((err) => {
+          if (err instanceof EnableBankingError || err instanceof ToolError) throw new ToolError("The account's bank could not be read just now, so no threshold can be attested. Try again later.");
+          throw err;
+        });
         if (balances.booked === undefined) throw new ToolError("The bank did not report a booked balance for this account, so no threshold can be attested.");
         sufficient = balances.booked >= min_balance;
       }

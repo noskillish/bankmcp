@@ -59,8 +59,12 @@ function readSettings(): Settings | undefined {
 function current(): Settings {
   const stamp = stampOf(settingsPath);
   if (stamp !== undefined && stamp !== settingsStamp) {
-    settings = readSettings() ?? settings;
-    settingsStamp = stamp;
+    const read = readSettings();
+    // A read that failed is tried again next time, not remembered as seen.
+    if (read) {
+      settings = read;
+      settingsStamp = stamp;
+    }
   }
   return settings;
 }

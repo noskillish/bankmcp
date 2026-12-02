@@ -110,3 +110,55 @@ test("a token that is unknown or has run out is refused as an invalid token, whi
   store.update((d) => void Object.values(d.oauth.tokens).forEach((t) => (t.expires = 1)));
   await assert.rejects(provider.verifyAccessToken(tokens.access_token), InvalidTokenError);
 });
+
+test("when two processes get past the first check together, the write itself lets only one spend the secret", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const storeOne = new Store(path);
+  const one = new SingleUserProvider(storeOne);
+  const two = new SingleUserProvider(new Store(path));
+  const { client, tokens } = await signIn(one, "Claude", ["bank:read"]);
+  const { out, res } = fakeRes();
+  await one.authorize(client, { codeChallenge: "c", redirectUri: "https://claude.ai/cb" }, res);
+  const ok = one.completeLogin(/name="request" value="([^"]+)"/.exec(out.body)![1]!, "correct horse", "1.2.3.4");
+  assert.ok("redirect" in ok);
+  const code = new URL(ok.redirect).searchParams.get("code")!;
+
+  // `one` has read the secret and found it good; before its write starts, the other process spends it.
+  const update = storeOne.update.bind(storeOne);
+  const raceOnce = (spend: () => Promise<unknown>) => {
+    storeOne.update = ((fn: Parameters<typeof update>[0]) => {
+      storeOne.update = update;
+      void spend(); // runs to its own write before returning
+      return update(fn);
+    }) as typeof storeOne.update;
+  };
+  raceOnce(() => two.exchangeAuthorizationCode(client, code));
+  await assert.rejects(one.exchangeAuthorizationCode(client, code), /already used/);
+  raceOnce(() => two.exchangeRefreshToken(client, tokens.refresh_token!));
+  await assert.rejects(one.exchangeRefreshToken(client, tokens.refresh_token!), /Invalid refresh token/);
+});
+
+test("a client whose registration was dropped is still listed and can still be signed out", async () => {
+  const { listClients, revokeClient } = await import("../src/auth.ts");
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const store = new Store(path);
+  const provider = new SingleUserProvider(store);
+  const { client, tokens } = await signIn(provider, "Verifier", ["bank:attest"]);
+  store.update((d) => void delete d.oauth.clients[client.client_id]);
+  assert.deepEqual(listClients(store).map((c) => [c.client_id, c.name, c.access]), [[client.client_id, "(registration removed)", "attestation only"]]);
+  assert.equal(revokeClient(store, client.client_id), true);
+  await assert.rejects(provider.verifyAccessToken(tokens.access_token), /Invalid access token/);
+  assert.deepEqual(listClients(store), []);
+  assert.equal(revokeClient(store, client.client_id), false);
+});
+
+test("registrations nobody signed in with are dropped before a signed-in client is", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const provider = new SingleUserProvider(new Store(path));
+  const mine = await signIn(provider, "Claude", ["bank:read"]);
+  // Registering needs no password. Anyone can do this.
+  for (let i = 0; i < 30; i += 1) await provider.clientsStore.registerClient!({ redirect_uris: ["https://claude.ai/cb"], client_name: `Stranger ${i}`, token_endpoint_auth_method: "none" });
+  assert.equal((await provider.clientsStore.getClient(mine.client.client_id))?.client_name, "Claude");
+  assert.ok((await provider.exchangeRefreshToken(mine.client, mine.tokens.refresh_token!)).access_token, "the owner's assistant can still refresh");
+  assert.ok(Object.keys(new Store(path).data.oauth.clients).length <= 21);
+});

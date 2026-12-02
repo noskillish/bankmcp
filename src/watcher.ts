@@ -62,6 +62,8 @@ export async function runWatches(opts: { force?: boolean } = {}): Promise<WatchR
     } catch (err) {
       let msg = (err as Error).message;
       if (err instanceof EnableBankingError) {
+        // Status and code only: the body can carry the bank's own text, and this goes to the log and the assistant.
+        msg = `Enable Banking returned ${err.summary}`;
         const lost = await sessionLost(account.session_id, err);
         if (err.rateLimited) msg = `the bank refused the request because too many were made (${err.summary}); the consent is still valid`;
         else if (lost) {
@@ -167,12 +169,18 @@ async function checkAccount(account: StoredAccount, watches: Watch[]): Promise<W
     txs = simplifyTransactions(fetched);
   }
 
-  const events = evaluate(account, watches, booked, txs);
-  // Written back in one go, and only the watches that still exist: one deleted during the bank call stays deleted.
-  store().update((d) => {
-    for (const w of watches) if (d.watches[w.id]) d.watches[w.id] = w;
-  });
-  return events;
+  // Evaluated on the watches as they are stored now, inside the write. The copies read before the bank call are
+  // stale by now: a watch can have been deleted, moved to another account by a new consent, or already marked by
+  // another run, and writing an old copy back would undo that.
+  const ids = new Set(watches.map((w) => w.id));
+  return store().update((d) =>
+    evaluate(
+      account,
+      Object.values(d.watches).filter((w) => ids.has(w.id) && w.active),
+      booked,
+      txs,
+    ),
+  );
 }
 
 async function notify(url: string, event: WatchEvent): Promise<void> {
