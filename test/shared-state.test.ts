@@ -99,3 +99,14 @@ test("one client is signed out from the command line while the server runs; the 
   assert.equal((await server.verifyAccessToken(mine.tokens.access_token)).clientId, mine.client.client_id);
   assert.deepEqual(listClients(cli).map((c) => c.name), ["Claude"]);
 });
+
+test("a token that is unknown or has run out is refused as an invalid token, which a client answers by refreshing", async () => {
+  const { InvalidTokenError } = await import("@modelcontextprotocol/sdk/server/auth/errors.js");
+  const store = new Store(join(mkdtempSync(join(tmpdir(), "bank-")), "store.json"));
+  const provider = new SingleUserProvider(store);
+  const { tokens } = await signIn(provider, "Claude", ["bank:read"]);
+  await assert.rejects(provider.verifyAccessToken("made-up"), InvalidTokenError);
+  await assert.rejects(provider.verifyAccessToken(tokens.refresh_token!), InvalidTokenError, "a refresh token is not an access token");
+  store.update((d) => void Object.values(d.oauth.tokens).forEach((t) => (t.expires = 1)));
+  await assert.rejects(provider.verifyAccessToken(tokens.access_token), InvalidTokenError);
+});

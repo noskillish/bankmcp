@@ -343,6 +343,9 @@ export class Store {
   }
 
   takePendingAuth(state: string): PendingAuth | undefined {
+    // Looked up before anything is written: the bank redirect is open to anyone, and a made-up state must not
+    // cost a write of the state file.
+    if (!Object.hasOwn(this.data.pending_auth, state)) return undefined;
     return this.update((d) => {
       if (!Object.hasOwn(d.pending_auth, state)) return undefined;
       const p = d.pending_auth[state];
