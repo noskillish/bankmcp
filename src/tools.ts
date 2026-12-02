@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { config, isConfigured } from "./config.ts";
-import { eb, EnableBankingError } from "./enablebanking.ts";
+import { eb, EnableBankingError, rateLimitMessage, sessionLost } from "./enablebanking.ts";
 import { pendingAuthIsLive, store, type StoredAccount, type WatchRule } from "./store.ts";
 import {
   daysAgo,
@@ -33,6 +33,13 @@ import {
 } from "./attestation.ts";
 
 const MAX_CONSENT_DAYS = 180;
+/**
+ * The most account references one call may carry. The server has one owner and a
+ * consent lists their own accounts, so 100 is far above any real library; it is a
+ * ceiling on the work a single call can ask for, not a product limit. It is also the
+ * array bound the element cap in mcp.ts is sized from, so the two must move together.
+ */
+const MAX_ACCOUNT_REFS = 100;
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
@@ -66,20 +73,29 @@ export function resolveAccount(ref: string): StoredAccount {
   throw new ToolError(`No account "${ref}". Call list_accounts for the uids and labels.`);
 }
 
-/** Runs a bank call and turns an expired consent into a clear next step. */
+/** Runs a bank call and turns a lost consent or a rate limit into a clear next step. */
 async function withAccount<T>(ref: string, fn: (a: StoredAccount) => Promise<T>): Promise<T> {
   const account = resolveAccount(ref);
+  const setStatus = (status: string) => {
+    if (store().data.sessions[account.session_id]?.status === status) return;
+    store().update((d) => {
+      const session = d.sessions[account.session_id];
+      if (session) session.status = status;
+    });
+  };
   try {
-    return await fn(account);
+    const result = await fn(account);
+    // A read that worked proves the consent works. Earlier versions could mark a session EXPIRED on a rate limit.
+    setStatus("AUTHORIZED");
+    return result;
   } catch (err) {
-    if (err instanceof EnableBankingError && err.consentGone) {
-      const session = store().data.sessions[account.session_id];
-      if (session) store().update((d) => void (d.sessions[session.id]!.status = "EXPIRED"));
-      throw new ToolError(
-        `The bank consent for ${session?.bank.name ?? "this account"} is no longer valid (${err.status}). Run start_consent for that bank again; the account keeps its label and watches.`,
-      );
-    }
-    throw err;
+    if (!(err instanceof EnableBankingError)) throw err;
+    const bank = store().data.sessions[account.session_id]?.bank.name ?? "The bank";
+    if (err.rateLimited) throw new ToolError(rateLimitMessage(bank, err));
+    const lost = await sessionLost(account.session_id, err);
+    if (!lost) throw err;
+    setStatus(lost);
+    throw new ToolError(`The bank consent for ${bank} is no longer valid (${err.summary}, session ${lost}). Run start_consent for that bank again; the account keeps its label and watches.`);
   }
 }
 
@@ -351,7 +367,13 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
         let live: string;
         try {
           live = (await eb.getSession(session.id)).status;
-          if (live !== session.status) s.update((d) => void (d.sessions[session.id]!.status = live));
+          if (live !== session.status) {
+            const status = live;
+            s.update((d) => {
+              const stored = d.sessions[session.id];
+              if (stored) stored.status = status;
+            });
+          }
         } catch (err) {
           live = err instanceof EnableBankingError ? `UNKNOWN (${err.status})` : "UNKNOWN";
         }
@@ -381,11 +403,13 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
       inputSchema: { session_id: z.string().describe("From consent_status") },
     },
     guard(async ({ session_id }) => {
-      if (!store().data.sessions[session_id]) throw new ToolError("Unknown session_id. See consent_status.");
+      if (!store().session(session_id)) throw new ToolError("Unknown session_id. See consent_status.");
       try {
         await eb.deleteSession(session_id);
       } catch (err) {
-        if (!(err instanceof EnableBankingError && err.consentGone)) throw err;
+        // Forget the bank here only when the consent is really over at Enable Banking. Otherwise it would live on
+        // there with no record of it on this server.
+        if (!(err instanceof EnableBankingError) || !(await sessionLost(session_id, err))) throw err;
       }
       store().update((d) => {
         for (const w of Object.values(d.watches)) if (d.accounts[w.account]?.session_id === session_id) delete d.watches[w.id];
@@ -415,10 +439,10 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
           continue;
         }
         try {
-          const b = simplifyBalances(await eb.getBalances(a.uid));
+          const b = await withAccount(a.uid, async () => simplifyBalances(await eb.getBalances(a.uid)));
           out.push({ ...base, booked: b.booked, available: b.available, balance_date: b.reference_date });
         } catch (err) {
-          out.push({ ...base, balance_error: err instanceof EnableBankingError ? `${err.status}${err.consentGone ? " (consent expired, run start_consent)" : ""}` : String(err) });
+          out.push({ ...base, balance_error: err instanceof ToolError ? err.message : err instanceof EnableBankingError ? `Enable Banking returned ${err.summary}` : String(err) });
         }
       }
       if (!out.length) return json({ accounts: [], hint: "No accounts linked yet. Use start_consent to connect a bank." });
@@ -435,7 +459,10 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
     },
     guard(async ({ account, label }) => {
       const a = resolveAccount(account);
-      store().update((d) => void (d.accounts[a.uid]!.label = label.trim()));
+      store().update((d) => {
+        const stored = d.accounts[a.uid];
+        if (stored) stored.label = label.trim();
+      });
       return json({ ok: true, uid: a.uid, label: label.trim() });
     }),
   );
@@ -519,7 +546,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
         "Defaults to the last 90 days. `checked` lists each account and date range searched; one with `complete: false` was not fully read.",
       inputSchema: {
         query: z.string().min(1).describe("Merchant name, invoice number or other text to look for"),
-        accounts: z.array(z.string()).optional().describe("Account uids or labels; default all"),
+        accounts: z.array(z.string()).max(MAX_ACCOUNT_REFS).optional().describe("Account uids or labels; default all (at most 100)"),
         from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default 90 days ago"),
         to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default today"),
       },
@@ -547,7 +574,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
         "a transaction counts as a transfer when its counterparty account is a connected account, or when another connected account has the opposite amount within two days. " +
         "Card purchases and refunds stay in. Defaults to the last 90 days; whole months give clean totals. `checked` lists each account and date range read.",
       inputSchema: {
-        accounts: z.array(z.string()).optional().describe("Account uids or labels; default all"),
+        accounts: z.array(z.string()).max(MAX_ACCOUNT_REFS).optional().describe("Account uids or labels; default all (at most 100)"),
         from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default 90 days ago"),
         to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default today"),
       },

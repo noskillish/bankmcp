@@ -2,10 +2,12 @@
 //   node src/cli.ts hash-password       → value for ADMIN_PASSWORD_HASH
 //   node src/cli.ts check               → verifies config and the Enable Banking application
 //   node src/cli.ts watch [--force]     → runs all watches once and prints what fired
+//   node src/cli.ts clients             → lists the assistants and services signed in to this server
+//   node src/cli.ts revoke <client_id>  → signs one of them out, without changing the password
 import { createInterface } from "node:readline";
 import { config, setupProblems } from "./config.ts";
 import { eb, EnableBankingError } from "./enablebanking.ts";
-import { hashPassword } from "./auth.ts";
+import { hashPassword, listClients, revokeClient } from "./auth.ts";
 import { store } from "./store.ts";
 import { daysLeft } from "./data.ts";
 import { runWatches } from "./watcher.ts";
@@ -86,7 +88,30 @@ switch (command) {
     console.log(JSON.stringify(await runWatches({ force: args.includes("--force") }), null, 2));
     break;
   }
+  case "clients": {
+    const clients = listClients(store());
+    if (!clients.length) console.log("No client is registered.");
+    for (const c of clients) {
+      // The name is whatever the client called itself when it registered; keep it to one printable line.
+      const name = (c.name ?? "unnamed").replace(/[^\x20-\x7e]/g, "?").slice(0, 60);
+      console.log(`${c.client_id}  ${name}  registered ${c.registered ?? "?"}  access: ${c.access}${c.signed_in_until ? ` until ${c.signed_in_until}` : ""}`);
+    }
+    break;
+  }
+  case "revoke": {
+    const id = args[0];
+    if (!id) {
+      console.error("Usage: bankmcp revoke <client_id>   (ids are listed by: bankmcp clients)");
+      process.exit(1);
+    }
+    if (!revokeClient(store(), id)) {
+      console.error(`No client with id ${id}. Nothing was changed.`);
+      process.exit(1);
+    }
+    console.log(`Signed out ${id}. Its tokens no longer work; other clients are not affected.`);
+    break;
+  }
   default:
-    console.log("Usage: bankmcp <hash-password [password] | check | watch [--force]>");
+    console.log("Usage: bankmcp <hash-password [password] | check | watch [--force] | clients | revoke <client_id>>");
     process.exit(command ? 1 : 0);
 }

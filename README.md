@@ -310,6 +310,10 @@ bank either way; that part is regulated and unavoidable.
   sent to you as a message. A sign-in you did not make is your alarm.
 - Forgot the password? Set `ADMIN_PASSWORD` (or `ADMIN_PASSWORD_HASH`) on the
   host and restart; the environment wins over the value stored at setup.
+- To sign one client out and leave the others alone, list them with
+  `node src/cli.ts clients` and run `node src/cli.ts revoke <client_id>`
+  (in a container: `docker exec bankmcp node src/cli.ts clients`). Its
+  tokens and its registration are removed at once; no restart is needed.
 - Changing `ADMIN_PASSWORD_HASH` (or `ADMIN_PASSWORD`) and restarting logs
   every client out. That is the kill switch. Revoking the consents at your
   bank, or deleting the state file, is the step beyond it.
@@ -324,6 +328,8 @@ npm run dev            # same, with reload and .env
 npm run check          # verify config and the Enable Banking application
 npm run hash-password  # produce ADMIN_PASSWORD_HASH
 npm run watch -- --force   # run all watches once, print what fired
+node src/cli.ts clients    # who is signed in to this server
+node src/cli.ts revoke ID  # sign one client out, without changing the password
 npm test               # unit tests (node:test)
 npm run typecheck
 sh scripts/build-mcpb.sh   # Claude Desktop bundle → dist/bankmcp.mcpb
@@ -351,7 +357,7 @@ src/config.ts         environment and data-directory configuration
 src/enablebanking.ts  JWT signing and a thin typed API client
 src/store.ts          the JSON state file
 src/data.ts           shaping balances and transactions for an assistant
-src/cli.ts            check, hash-password, watch
+src/cli.ts            check, hash-password, watch, clients, revoke
 bin/bankmcp.js        the npx entry; dispatches to stdio or cli
 scripts/              build-mcpb.sh (Claude Desktop bundle), banks.ts and site.ts (landing subpages), local-chat.ts (Ollama bridge)
 plugin/               Claude Code plugin: setup and deploy skills, bank skill

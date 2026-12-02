@@ -83,21 +83,48 @@ export interface Application {
   active: boolean;
 }
 
+/** Enable Banking error codes that say the bank consent behind a session can no longer be used. */
+const CONSENT_GONE_CODES = new Set(["EXPIRED_SESSION", "CLOSED_SESSION", "REVOKED_SESSION", "SESSION_DOES_NOT_EXIST"]);
+
 export class EnableBankingError extends Error {
   status: number;
   body: string;
-  constructor(status: number, body: string) {
+  /** The `error` field of Enable Banking's error response, e.g. ASPSP_RATE_LIMIT_EXCEEDED. */
+  code?: string;
+  /** Seconds from a Retry-After header, when the response had one. */
+  retryAfterSeconds?: number;
+  constructor(status: number, body: string, retryAfter?: string | null) {
     super(`Enable Banking API ${status}: ${body}`);
     this.status = status;
     this.body = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown } | null;
+      if (typeof parsed?.error === "string") this.code = parsed.error;
+    } catch {
+      // not JSON: no code
+    }
+    const seconds = Number(retryAfter);
+    if (retryAfter && Number.isFinite(seconds) && seconds >= 0) this.retryAfterSeconds = seconds;
   }
   /** True when Enable Banking refuses because the application has not been activated yet. */
   get applicationInactive(): boolean {
     return this.status === 403 && /not active/i.test(this.body);
   }
-  /** True when the bank consent behind this call is no longer usable. */
+  /** True when the bank, or Enable Banking on its behalf, refuses because too many requests were made. The consent is untouched. */
+  get rateLimited(): boolean {
+    return this.status === 429 || this.code === "ASPSP_RATE_LIMIT_EXCEEDED";
+  }
+  /**
+   * True when Enable Banking says outright that the session is over. Decided by its error code, never by words in
+   * the message: a bank's rate-limit text can say "consent" while the consent is fine. An error without such a
+   * code may still mean a lost consent; `sessionLost` settles that by asking for the session's status.
+   */
   get consentGone(): boolean {
-    return this.status === 401 || this.status === 403 || this.status === 410 || /session|consent|expired|revoked/i.test(this.body);
+    return !this.rateLimited && this.code !== undefined && CONSENT_GONE_CODES.has(this.code);
+  }
+  /** Status and code only. Safe to log and to show: the body can carry the bank's own text. */
+  get summary(): string {
+    return `${this.status}${this.code ? ` ${this.code}` : ""}`;
   }
 }
 
@@ -143,7 +170,7 @@ async function api<T>(method: string, path: string, body?: unknown, query?: Reco
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
-  if (!res.ok) throw new EnableBankingError(res.status, text);
+  if (!res.ok) throw new EnableBankingError(res.status, text, res.headers.get("retry-after"));
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -188,3 +215,26 @@ export const eb = {
       continuation_key: opts.continuationKey,
     }),
 };
+
+/**
+ * Whether a failed bank call means the consent is lost, and if so the session's status. A consent is only called
+ * lost when Enable Banking says so: by its error code, or by the session's own status when asked. A rate limit, an
+ * inactive application or an outage is never a lost consent, so nobody is sent through a bank login for nothing.
+ */
+export async function sessionLost(sessionId: string, err: EnableBankingError): Promise<string | undefined> {
+  if (err.rateLimited || err.applicationInactive || err.status < 400 || err.status >= 500) return undefined;
+  try {
+    const live = (await eb.getSession(sessionId)).status;
+    if (live !== "AUTHORIZED") return live;
+  } catch (e) {
+    // Enable Banking no longer knows the session at all.
+    if (e instanceof EnableBankingError && (e.consentGone || e.status === 404)) return "EXPIRED";
+  }
+  return err.consentGone ? "EXPIRED" : undefined;
+}
+
+/** What to tell the assistant when the bank refuses for too many requests. */
+export function rateLimitMessage(bank: string, err: EnableBankingError, now = Date.now()): string {
+  const when = err.retryAfterSeconds !== undefined ? `after ${new Date(now + err.retryAfterSeconds * 1000).toISOString().slice(0, 16)}Z` : "later; banks allow only a few reads a day without the account holder present, so it can take until tomorrow";
+  return `${bank} refused the request because too many were made (${err.summary}). The consent is still valid: do not run start_consent. Try again ${when}.`;
+}

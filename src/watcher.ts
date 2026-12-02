@@ -3,7 +3,7 @@
 // access without the account holder present). Nothing is stored except which
 // transaction ids already triggered a notification.
 import { config } from "./config.ts";
-import { eb, EnableBankingError } from "./enablebanking.ts";
+import { eb, EnableBankingError, sessionLost } from "./enablebanking.ts";
 import { store, type StoredAccount, type Watch } from "./store.ts";
 import { daysLeft, isoDate, simplifyBalances, simplifyTransactions, type SimpleTransaction } from "./data.ts";
 
@@ -37,7 +37,10 @@ export async function runWatches(opts: { force?: boolean } = {}): Promise<WatchR
     if (left <= 7 && !session.expiry_notified) {
       const text = `Bank consent for ${session.bank.name} expires in ${left} day${left === 1 ? "" : "s"}. Ask your assistant to connect the bank again to renew it.`;
       run.events.push({ watch_id: "consent", account: session.bank.name, type: "consent_expiring", text });
-      s.update((d) => void (d.sessions[session.id]!.expiry_notified = true));
+      s.update((d) => {
+        const stored = d.sessions[session.id];
+        if (stored) stored.expiry_notified = true;
+      });
     }
   }
 
@@ -57,11 +60,26 @@ export async function runWatches(opts: { force?: boolean } = {}): Promise<WatchR
       run.events.push(...(await checkAccount(account, watches)));
       run.checked_accounts += 1;
     } catch (err) {
-      const msg = err instanceof EnableBankingError && err.consentGone ? `consent for ${account.label ?? account.name} is no longer valid` : (err as Error).message;
+      let msg = (err as Error).message;
+      if (err instanceof EnableBankingError) {
+        const lost = await sessionLost(account.session_id, err);
+        if (err.rateLimited) msg = `the bank refused the request because too many were made (${err.summary}); the consent is still valid`;
+        else if (lost) {
+          msg = `consent for ${account.label ?? account.name} is no longer valid (session ${lost})`;
+          s.update((d) => {
+            const stored = d.sessions[account.session_id];
+            if (stored) stored.status = lost;
+          });
+        }
+      }
       run.errors.push(`${account.label ?? account.name ?? uid}: ${msg}`);
       log(`check failed for ${uid}`, msg);
     }
-    s.update((d) => void (d.accounts[uid]!.last_polled = new Date().toISOString()));
+    // The account can be gone by now: a bank disconnected while its check was running.
+    s.update((d) => {
+      const stored = d.accounts[uid];
+      if (stored) stored.last_polled = new Date().toISOString();
+    });
   }
 
   // Notifications go to the one destination the operator configured on the host. A watch cannot
@@ -150,8 +168,10 @@ async function checkAccount(account: StoredAccount, watches: Watch[]): Promise<W
   }
 
   const events = evaluate(account, watches, booked, txs);
-  const s = store();
-  for (const w of watches) s.putWatch(w);
+  // Written back in one go, and only the watches that still exist: one deleted during the bank call stays deleted.
+  store().update((d) => {
+    for (const w of watches) if (d.watches[w.id]) d.watches[w.id] = w;
+  });
   return events;
 }
 

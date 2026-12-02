@@ -8,7 +8,7 @@ import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprot
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { InvalidGrantError, InvalidClientError, InvalidClientMetadataError, InvalidScopeError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidClientMetadataError, InvalidScopeError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { config } from "./config.ts";
 import { maxAttestableBalance } from "./attestation.ts";
 import { loginPage } from "./pages.ts";
@@ -81,6 +81,47 @@ interface PendingLogin {
   attempts: number;
 }
 
+export interface ClientSummary {
+  client_id: string;
+  name?: string;
+  registered?: string;
+  /** What its tokens allow: "all accounts", "attestation only", or "nothing" when it holds no live token. */
+  access: "all accounts" | "attestation only" | "nothing";
+  /** When its last live token runs out. */
+  signed_in_until?: string;
+}
+
+/** The registered clients and what each can currently do. For the operator at the command line. */
+export function listClients(store: Store, t = now()): ClientSummary[] {
+  const d = store.data;
+  return Object.values(d.oauth.clients).map((c) => {
+    const live = Object.values(d.oauth.tokens).filter((x) => x.client_id === c.client_id && x.expires >= t);
+    return {
+      client_id: c.client_id,
+      name: c.client_name,
+      registered: c.client_id_issued_at ? new Date(c.client_id_issued_at * 1000).toISOString().slice(0, 10) : undefined,
+      access: !live.length ? "nothing" : live.every((x) => attestOnly(x.scopes)) ? "attestation only" : "all accounts",
+      signed_in_until: live.length ? new Date(Math.max(...live.map((x) => x.expires)) * 1000).toISOString().slice(0, 10) : undefined,
+    };
+  });
+}
+
+/**
+ * Signs one client out for good: its tokens, any unspent authorization code and its registration are removed.
+ * Everyone else stays signed in, which changing the password would not allow. A running server follows the state
+ * file, so this takes effect on its next request. Returns false when there is no such client.
+ */
+export function revokeClient(store: Store, clientId: string): boolean {
+  if (!Object.hasOwn(store.data.oauth.clients, clientId)) return false;
+  return store.update((d) => {
+    if (!Object.hasOwn(d.oauth.clients, clientId)) return false;
+    delete d.oauth.clients[clientId];
+    for (const [k, v] of Object.entries(d.oauth.tokens)) if (v.client_id === clientId) delete d.oauth.tokens[k];
+    for (const [k, v] of Object.entries(d.oauth.codes)) if (v.client_id === clientId) delete d.oauth.codes[k];
+    return true;
+  });
+}
+
 export interface LoginEvent {
   ok: boolean;
   ip: string;
@@ -117,7 +158,9 @@ export class SingleUserProvider implements OAuthServerProvider {
     const store = this.store;
     return {
       getClient(clientId) {
-        return store.data.oauth.clients[clientId] as OAuthClientInformationFull | undefined;
+        // Own entries only: an id such as "constructor" must not find something on the object's prototype.
+        const clients = store.data.oauth.clients;
+        return Object.hasOwn(clients, clientId) ? (clients[clientId] as OAuthClientInformationFull) : undefined;
       },
       registerClient(client) {
         for (const uri of client.redirect_uris) {
@@ -238,6 +281,8 @@ export class SingleUserProvider implements OAuthServerProvider {
     if (redirectUri && redirectUri !== c.redirect_uri) throw fail(`redirect_uri does not match (${redirectUri} vs ${c.redirect_uri})`);
     if (resource && c.resource && resource.href !== c.resource) throw fail(`resource does not match (${resource.href} vs ${c.resource})`);
     return this.store.update((d) => {
+      // Checked again where it is spent: a code is good for one exchange, whoever else shares the state file.
+      if (!d.oauth.codes[key]) throw fail("authorization code already used");
       delete d.oauth.codes[key];
       return this.issue(d.oauth.tokens, client.client_id, c.scopes, c.resource);
     });
@@ -252,6 +297,8 @@ export class SingleUserProvider implements OAuthServerProvider {
     // A refresh may narrow what was granted, never widen it: an attestation-only token must not become a full one.
     if (scopes?.length && t.scopes.length && scopes.some((s) => !t.scopes.includes(s))) throw new InvalidScopeError("Requested scope was not granted");
     return this.store.update((d) => {
+      // Rotation: the old refresh token is spent in the same write that issues the new pair, and only once.
+      if (!d.oauth.tokens[key]) throw new InvalidGrantError("Invalid refresh token");
       delete d.oauth.tokens[key];
       return this.issue(d.oauth.tokens, client.client_id, scopes?.length ? scopes : t.scopes, t.resource);
     });
@@ -259,8 +306,10 @@ export class SingleUserProvider implements OAuthServerProvider {
 
   async verifyAccessToken(tokenValue: string): Promise<AuthInfo> {
     const t = this.store.data.oauth.tokens[sha256(tokenValue)];
-    if (!t || t.kind !== "access") throw new InvalidClientError("Invalid access token");
-    if (t.expires < now()) throw new InvalidClientError("Access token expired");
+    // InvalidTokenError is answered with 401, which tells the client to refresh or sign in again. Any other
+    // error here becomes a 400, and a client whose token ran out or was revoked would not know to do either.
+    if (!t || t.kind !== "access") throw new InvalidTokenError("Invalid access token");
+    if (t.expires < now()) throw new InvalidTokenError("Access token expired");
     return { token: tokenValue, clientId: t.client_id, scopes: t.scopes, expiresAt: t.expires, resource: t.resource ? new URL(t.resource) : undefined };
   }
 

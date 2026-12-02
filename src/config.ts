@@ -1,7 +1,7 @@
 // Configuration comes from two places. Environment variables always win.
 // Anything missing is read from the data directory, where the first-run
 // setup page stores the application id, the key file and the password hash.
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -28,20 +28,56 @@ export interface Settings {
 
 const settingsPath = join(dataDir, "settings.json");
 const keyPath = join(dataDir, "enablebanking.pem");
-let settings: Settings = readSettings();
+let settingsStamp = stampOf(settingsPath);
+let settings: Settings = readSettings() ?? {};
 
-function readSettings(): Settings {
+function stampOf(path: string): string | undefined {
   try {
-    return existsSync(settingsPath) ? (JSON.parse(readFileSync(settingsPath, "utf8")) as Settings) : {};
+    const s = statSync(path, { bigint: true });
+    return `${s.mtimeNs}:${s.size}:${s.ino}`;
   } catch {
-    return {};
+    return undefined;
   }
+}
+
+function readSettings(): Settings | undefined {
+  try {
+    if (!existsSync(settingsPath)) return undefined;
+    const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as Settings | null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The stored settings, as the file has them now. Another process may have finished setup since this one started
+ * (a desktop client can run the local server twice). A file that is missing or unreadable changes nothing: the
+ * settings already in memory are kept, so a bad read can never make a configured server look unconfigured and
+ * reopen its setup page.
+ */
+function current(): Settings {
+  const stamp = stampOf(settingsPath);
+  if (stamp !== undefined && stamp !== settingsStamp) {
+    settings = readSettings() ?? settings;
+    settingsStamp = stamp;
+  }
+  return settings;
 }
 
 export function saveSettings(patch: Settings): void {
   mkdirSync(dataDir, { recursive: true });
-  settings = { ...settings, ...patch };
-  writeFileSync(settingsPath, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  settings = { ...current(), ...patch };
+  // Written whole or not at all: a reader in another process never sees half a file.
+  const tmp = `${settingsPath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
+    renameSync(tmp, settingsPath);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  settingsStamp = stampOf(settingsPath);
 }
 
 export function saveKeyFile(pem: string): void {
@@ -62,7 +98,7 @@ function detectBaseUrl(): string {
 export const config = {
   localMode,
   get appId(): string {
-    return env.EB_APP_ID ?? settings.app_id ?? "";
+    return env.EB_APP_ID ?? current().app_id ?? "";
   },
   get privateKey(): string {
     return env.EB_PRIVATE_KEY ?? "";
@@ -73,7 +109,7 @@ export const config = {
   },
   apiBase: env.EB_API_BASE ?? "https://api.enablebanking.com",
   get country(): string {
-    return (env.DEFAULT_COUNTRY ?? settings.country ?? "DK").toUpperCase();
+    return (env.DEFAULT_COUNTRY ?? current().country ?? "DK").toUpperCase();
   },
   port,
   host,
@@ -81,13 +117,13 @@ export const config = {
   dataDir,
   appName: env.APP_NAME ?? "BankMCP™",
   get registeredEmail(): string | undefined {
-    return settings.registered_email;
+    return current().registered_email;
   },
   get registeredVisible(): boolean | undefined {
-    return settings.registered_visible;
+    return current().registered_visible;
   },
   get adminPasswordHash(): string {
-    return env.ADMIN_PASSWORD_HASH ?? settings.admin_password_hash ?? "";
+    return env.ADMIN_PASSWORD_HASH ?? current().admin_password_hash ?? "";
   },
   adminPassword: env.ADMIN_PASSWORD ?? "",
   notifyWebhookUrl: env.NOTIFY_WEBHOOK_URL ?? "",

@@ -1,7 +1,14 @@
 // The only state this server keeps: bank sessions and account ids, watches,
 // and the OAuth clients/tokens for the MCP connector. One JSON file, written
 // atomically. Transactions and balances are never stored.
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
+//
+// More than one process can share the file: a desktop client may start the
+// local server twice, and the CLI runs beside a hosted server. So the file is
+// the truth and memory is a copy of it. Every read checks whether the file
+// changed, and every write happens under a lock file, starting from what is on
+// disk at that moment.
+import { chownSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { config } from "./config.ts";
 
@@ -123,41 +130,139 @@ const empty = (): StoreData => ({
   oauth: { clients: {}, codes: {}, tokens: {} },
 });
 
+/** How long a write waits for another process to finish its own. Their writes take milliseconds. */
+const LOCK_WAIT_MS = 2000;
+/** A lock file older than this was left behind by a process that died while writing. */
+const LOCK_STALE_MS = 10_000;
+
+const sleep = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Identifies one version of the file. Every write replaces the file, so a new version has a new time and inode. */
+function stampOf(path: string): string | undefined {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.mtimeNs}:${s.ctimeNs}:${s.size}:${s.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function parse(text: string): StoreData {
+  const parsed = JSON.parse(text) as Partial<StoreData> | null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a JSON object");
+  return { ...empty(), ...parsed, oauth: { ...empty().oauth, ...(parsed.oauth ?? {}) } };
+}
+
+/**
+ * Takes the lock file, waiting for another writer. Returns false when it could not be taken in time or the
+ * directory cannot be written; the write then goes ahead without it, which is what every write did before.
+ */
+function acquire(lock: string): boolean {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      mkdirSync(dirname(lock), { recursive: true });
+      closeSync(openSync(lock, "wx", 0o600));
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    }
+    if (Date.now() >= deadline) return false;
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+        rmSync(lock, { force: true });
+        continue;
+      }
+    } catch {
+      continue; // released between the two calls
+    }
+    sleep(15);
+  }
+}
+
+/** A command run as root beside the server (docker exec) must not leave a state file the server's own user cannot open. */
+function keepOwner(tmp: string, target: string): void {
+  if (process.getuid?.() !== 0) return;
+  try {
+    const { uid, gid } = statSync(target);
+    if (uid !== 0) chownSync(tmp, uid, gid);
+  } catch {
+    // no earlier file: nothing to match
+  }
+}
+
 export class Store {
   readonly path: string;
-  data: StoreData;
+  private current: StoreData;
+  /** The version of the file that `current` mirrors. */
+  private stamp: string | undefined;
+  /** Above zero while this process holds the lock file. */
+  private depth = 0;
 
   constructor(path = join(config.dataDir, "bank.json")) {
     this.path = path;
-    this.data = empty();
+    this.current = empty();
     // Earlier versions named the file openbank.json or openbanking.json.
     for (const old of ["openbanking.json", "openbank.json"]) {
       const legacy = join(dirname(path), old);
       if (!existsSync(path) && existsSync(legacy)) renameSync(legacy, path);
     }
     if (existsSync(path)) {
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<StoreData>;
-      this.data = { ...empty(), ...parsed, oauth: { ...empty().oauth, ...(parsed.oauth ?? {}) } };
+      // A state file that cannot be read stops the start. Carrying on with empty state would overwrite it.
+      this.stamp = stampOf(path);
+      this.current = parse(readFileSync(path, "utf8"));
     }
   }
 
-  save(): void {
+  /** The state, as the file has it now. */
+  get data(): StoreData {
+    this.refresh();
+    return this.current;
+  }
+
+  /** Picks up what another process wrote. A missing or unreadable file changes nothing: memory is kept. */
+  private refresh(always = false): void {
+    // Inside an update the callback's own changes are not on disk yet; reloading would throw them away.
+    if (this.depth > (always ? 1 : 0)) return;
+    const stamp = stampOf(this.path);
+    if (stamp === undefined || (!always && stamp === this.stamp)) return;
     try {
-      mkdirSync(join(this.path, ".."), { recursive: true });
-      const tmp = `${this.path}.tmp`;
-      writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-      renameSync(tmp, this.path);
+      this.current = parse(readFileSync(this.path, "utf8"));
     } catch (err) {
+      if (stamp !== this.stamp) console.error(`[bank] cannot read state file ${this.path}, keeping the state in memory: ${(err as Error).message}`);
+    }
+    this.stamp = stamp;
+  }
+
+  save(): void {
+    const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(dirname(this.path), { recursive: true });
+      writeFileSync(tmp, JSON.stringify(this.current, null, 2), { mode: 0o600 });
+      keepOwner(tmp, this.path);
+      renameSync(tmp, this.path);
+      this.stamp = stampOf(this.path);
+    } catch (err) {
+      rmSync(tmp, { force: true });
       console.error(`[bank] cannot write state file ${this.path}: ${(err as Error).message}`);
       throw err;
     }
   }
 
-  /** Mutate under a callback and persist once. */
+  /** Mutate under a callback and persist once. The callback sees the state as it is on disk, not as it was read earlier. */
   update<T>(fn: (d: StoreData) => T): T {
-    const result = fn(this.data);
-    this.save();
-    return result;
+    const locked = this.depth === 0 && acquire(`${this.path}.lock`);
+    this.depth += 1;
+    try {
+      this.refresh(true);
+      const result = fn(this.current);
+      // An update inside an update is written once, by the outer one.
+      if (this.depth === 1) this.save();
+      return result;
+    } finally {
+      this.depth -= 1;
+      if (locked) rmSync(`${this.path}.lock`, { force: true });
+    }
   }
 
   // --- Sessions & accounts ---
@@ -212,8 +317,16 @@ export class Store {
     return Object.values(this.data.accounts);
   }
 
+  // Lookups by a name that came from outside only find the store's own entries: "constructor" or "__proto__"
+  // must not find something on the object's prototype and pass for a record.
   account(uid: string): StoredAccount | undefined {
-    return this.data.accounts[uid];
+    const accounts = this.data.accounts;
+    return Object.hasOwn(accounts, uid) ? accounts[uid] : undefined;
+  }
+
+  session(id: string): StoredSession | undefined {
+    const sessions = this.data.sessions;
+    return Object.hasOwn(sessions, id) ? sessions[id] : undefined;
   }
 
   sessions(): StoredSession[] {
@@ -230,7 +343,11 @@ export class Store {
   }
 
   takePendingAuth(state: string): PendingAuth | undefined {
+    // Looked up before anything is written: the bank redirect is open to anyone, and a made-up state must not
+    // cost a write of the state file.
+    if (!Object.hasOwn(this.data.pending_auth, state)) return undefined;
     return this.update((d) => {
+      if (!Object.hasOwn(d.pending_auth, state)) return undefined;
       const p = d.pending_auth[state];
       delete d.pending_auth[state];
       return p;
@@ -251,7 +368,7 @@ export class Store {
 
   deleteWatch(id: string): boolean {
     return this.update((d) => {
-      const had = id in d.watches;
+      const had = Object.hasOwn(d.watches, id);
       delete d.watches[id];
       return had;
     });
