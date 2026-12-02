@@ -403,7 +403,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
       inputSchema: { session_id: z.string().describe("From consent_status") },
     },
     guard(async ({ session_id }) => {
-      if (!store().data.sessions[session_id]) throw new ToolError("Unknown session_id. See consent_status.");
+      if (!store().session(session_id)) throw new ToolError("Unknown session_id. See consent_status.");
       try {
         await eb.deleteSession(session_id);
       } catch (err) {

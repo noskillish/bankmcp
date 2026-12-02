@@ -317,8 +317,16 @@ export class Store {
     return Object.values(this.data.accounts);
   }
 
+  // Lookups by a name that came from outside only find the store's own entries: "constructor" or "__proto__"
+  // must not find something on the object's prototype and pass for a record.
   account(uid: string): StoredAccount | undefined {
-    return this.data.accounts[uid];
+    const accounts = this.data.accounts;
+    return Object.hasOwn(accounts, uid) ? accounts[uid] : undefined;
+  }
+
+  session(id: string): StoredSession | undefined {
+    const sessions = this.data.sessions;
+    return Object.hasOwn(sessions, id) ? sessions[id] : undefined;
   }
 
   sessions(): StoredSession[] {
@@ -336,6 +344,7 @@ export class Store {
 
   takePendingAuth(state: string): PendingAuth | undefined {
     return this.update((d) => {
+      if (!Object.hasOwn(d.pending_auth, state)) return undefined;
       const p = d.pending_auth[state];
       delete d.pending_auth[state];
       return p;
@@ -356,7 +365,7 @@ export class Store {
 
   deleteWatch(id: string): boolean {
     return this.update((d) => {
-      const had = id in d.watches;
+      const had = Object.hasOwn(d.watches, id);
       delete d.watches[id];
       return had;
     });

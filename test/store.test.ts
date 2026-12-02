@@ -152,3 +152,13 @@ test("processes writing at the same moment do not lose each other's writes", asy
   assert.equal(Object.keys(new Store(path).data.pending_auth).length, 101);
   assert.deepEqual(readdirSync(dir), ["store.json"]);
 });
+
+test("names that live on every object are not mistaken for stored records", () => {
+  const s = new Store(join(mkdtempSync(join(tmpdir(), "bank-")), "store.json"));
+  for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.equal(s.takePendingAuth(name), undefined, `pending login ${name}`);
+    assert.equal(s.account(name), undefined, `account ${name}`);
+    assert.equal(s.session(name), undefined, `session ${name}`);
+    assert.equal(s.deleteWatch(name), false, `watch ${name}`);
+  }
+});

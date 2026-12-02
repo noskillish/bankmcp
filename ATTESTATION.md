@@ -147,4 +147,4 @@ Then, in order: the version is known; the algorithm is `ed25519`; `key_id` match
 
 ## Turning it off
 
-Unset `ATTESTATION_ENABLED` and restart, or revoke the caller's token by changing your admin password. Either takes effect immediately. Attestations already issued expire within five minutes on their own.
+Sign the caller out on its own: `node src/cli.ts clients` lists who is signed in, and `node src/cli.ts revoke <client_id>` removes that one client's tokens and registration (in a container: `docker exec bankmcp node src/cli.ts ...`). Your own assistant stays signed in. Or unset `ATTESTATION_ENABLED` and restart, or change your admin password, which signs every client out. Each takes effect immediately. Attestations already issued expire within five minutes on their own.

@@ -81,6 +81,47 @@ interface PendingLogin {
   attempts: number;
 }
 
+export interface ClientSummary {
+  client_id: string;
+  name?: string;
+  registered?: string;
+  /** What its tokens allow: "all accounts", "attestation only", or "nothing" when it holds no live token. */
+  access: "all accounts" | "attestation only" | "nothing";
+  /** When its last live token runs out. */
+  signed_in_until?: string;
+}
+
+/** The registered clients and what each can currently do. For the operator at the command line. */
+export function listClients(store: Store, t = now()): ClientSummary[] {
+  const d = store.data;
+  return Object.values(d.oauth.clients).map((c) => {
+    const live = Object.values(d.oauth.tokens).filter((x) => x.client_id === c.client_id && x.expires >= t);
+    return {
+      client_id: c.client_id,
+      name: c.client_name,
+      registered: c.client_id_issued_at ? new Date(c.client_id_issued_at * 1000).toISOString().slice(0, 10) : undefined,
+      access: !live.length ? "nothing" : live.every((x) => attestOnly(x.scopes)) ? "attestation only" : "all accounts",
+      signed_in_until: live.length ? new Date(Math.max(...live.map((x) => x.expires)) * 1000).toISOString().slice(0, 10) : undefined,
+    };
+  });
+}
+
+/**
+ * Signs one client out for good: its tokens, any unspent authorization code and its registration are removed.
+ * Everyone else stays signed in, which changing the password would not allow. A running server follows the state
+ * file, so this takes effect on its next request. Returns false when there is no such client.
+ */
+export function revokeClient(store: Store, clientId: string): boolean {
+  if (!Object.hasOwn(store.data.oauth.clients, clientId)) return false;
+  return store.update((d) => {
+    if (!Object.hasOwn(d.oauth.clients, clientId)) return false;
+    delete d.oauth.clients[clientId];
+    for (const [k, v] of Object.entries(d.oauth.tokens)) if (v.client_id === clientId) delete d.oauth.tokens[k];
+    for (const [k, v] of Object.entries(d.oauth.codes)) if (v.client_id === clientId) delete d.oauth.codes[k];
+    return true;
+  });
+}
+
 export interface LoginEvent {
   ok: boolean;
   ip: string;
@@ -117,7 +158,9 @@ export class SingleUserProvider implements OAuthServerProvider {
     const store = this.store;
     return {
       getClient(clientId) {
-        return store.data.oauth.clients[clientId] as OAuthClientInformationFull | undefined;
+        // Own entries only: an id such as "constructor" must not find something on the object's prototype.
+        const clients = store.data.oauth.clients;
+        return Object.hasOwn(clients, clientId) ? (clients[clientId] as OAuthClientInformationFull) : undefined;
       },
       registerClient(client) {
         for (const uri of client.redirect_uris) {

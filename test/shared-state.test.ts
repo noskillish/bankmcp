@@ -66,3 +66,36 @@ test("an authorization code and a refresh token are each good once, across proce
   await assert.rejects(two.exchangeRefreshToken(client, tokens.refresh_token!), /Invalid refresh token/);
   assert.equal((await two.verifyAccessToken(rotated.access_token)).clientId, client.client_id);
 });
+
+async function signIn(provider: InstanceType<typeof SingleUserProvider>, name: string, scopes: string[]) {
+  const client = await provider.clientsStore.registerClient!({ redirect_uris: ["https://claude.ai/cb"], client_name: name, token_endpoint_auth_method: "none" });
+  const { out, res } = fakeRes();
+  await provider.authorize(client, { codeChallenge: "c", redirectUri: "https://claude.ai/cb", scopes }, res);
+  const ok = provider.completeLogin(/name="request" value="([^"]+)"/.exec(out.body)![1]!, "correct horse", "1.2.3.4");
+  assert.ok("redirect" in ok);
+  return { client, tokens: await provider.exchangeAuthorizationCode(client, new URL(ok.redirect).searchParams.get("code")!) };
+}
+
+test("one client is signed out from the command line while the server runs; the others stay", async () => {
+  const { listClients, revokeClient } = await import("../src/auth.ts");
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const server = new SingleUserProvider(new Store(path));
+  const mine = await signIn(server, "Claude", ["bank:read"]);
+  const verifier = await signIn(server, "Verifier", ["bank:attest"]);
+
+  const cli = new Store(path); // another process
+  assert.deepEqual(
+    listClients(cli).map((c) => [c.name, c.access]),
+    [["Claude", "all accounts"], ["Verifier", "attestation only"]],
+  );
+  assert.equal(revokeClient(cli, "no-such-client"), false);
+  assert.equal(revokeClient(cli, "__proto__"), false);
+  assert.equal(revokeClient(cli, verifier.client.client_id), true);
+
+  await assert.rejects(server.verifyAccessToken(verifier.tokens.access_token), /Invalid access token/);
+  await assert.rejects(server.exchangeRefreshToken(verifier.client, verifier.tokens.refresh_token!), /Invalid refresh token/);
+  assert.equal(await server.clientsStore.getClient(verifier.client.client_id), undefined, "its registration is gone too");
+  for (const name of ["constructor", "__proto__", "toString"]) assert.equal(await server.clientsStore.getClient(name), undefined, `client ${name}`);
+  assert.equal((await server.verifyAccessToken(mine.tokens.access_token)).clientId, mine.client.client_id);
+  assert.deepEqual(listClients(cli).map((c) => c.name), ["Claude"]);
+});
