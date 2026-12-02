@@ -3,7 +3,7 @@ import { registerTools } from "./tools.ts";
 import { registerPrompts } from "./prompts.ts";
 import { attestationEnabled } from "./attestation.ts";
 
-export const VERSION = "0.1.15";
+export const VERSION = "0.1.16";
 
 /**
  * The ceiling on one tool call's arguments, counted the way @modelcontextprotocol/sdk
