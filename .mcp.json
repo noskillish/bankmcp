@@ -2,7 +2,7 @@
   "mcpServers": {
     "bank": {
       "command": "node",
-      "args": ["--env-file=.env", "src/stdio.ts"]
+      "args": ["--env-file-if-exists=.env", "src/stdio.ts"]
     }
   }
 }
