@@ -238,6 +238,8 @@ export class SingleUserProvider implements OAuthServerProvider {
     if (redirectUri && redirectUri !== c.redirect_uri) throw fail(`redirect_uri does not match (${redirectUri} vs ${c.redirect_uri})`);
     if (resource && c.resource && resource.href !== c.resource) throw fail(`resource does not match (${resource.href} vs ${c.resource})`);
     return this.store.update((d) => {
+      // Checked again where it is spent: a code is good for one exchange, whoever else shares the state file.
+      if (!d.oauth.codes[key]) throw fail("authorization code already used");
       delete d.oauth.codes[key];
       return this.issue(d.oauth.tokens, client.client_id, c.scopes, c.resource);
     });
@@ -252,6 +254,8 @@ export class SingleUserProvider implements OAuthServerProvider {
     // A refresh may narrow what was granted, never widen it: an attestation-only token must not become a full one.
     if (scopes?.length && t.scopes.length && scopes.some((s) => !t.scopes.includes(s))) throw new InvalidScopeError("Requested scope was not granted");
     return this.store.update((d) => {
+      // Rotation: the old refresh token is spent in the same write that issues the new pair, and only once.
+      if (!d.oauth.tokens[key]) throw new InvalidGrantError("Invalid refresh token");
       delete d.oauth.tokens[key];
       return this.issue(d.oauth.tokens, client.client_id, scopes?.length ? scopes : t.scopes, t.resource);
     });
