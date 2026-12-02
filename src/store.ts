@@ -7,7 +7,7 @@
 // the truth and memory is a copy of it. Every read checks whether the file
 // changed, and every write happens under a lock file, starting from what is on
 // disk at that moment.
-import { chownSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fchownSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { config } from "./config.ts";
@@ -153,6 +153,18 @@ function parse(text: string): StoreData {
   return { ...empty(), ...parsed, oauth: { ...empty().oauth, ...(parsed.oauth ?? {}) } };
 }
 
+/** What this process writes into a lock file it takes, so it only ever releases its own. */
+const lockToken = `${process.pid} ${randomBytes(8).toString("hex")}`;
+
+/**
+ * True when a lock file was left behind by a process that died while writing: it is far older than any write
+ * takes, or dated in the future by a clock that was set back. Age is the only test. Whether the owner still runs
+ * cannot be asked reliably: two containers sharing a volume do not see each other's processes.
+ */
+function abandoned(lock: string): boolean {
+  return Math.abs(Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS;
+}
+
 /**
  * Takes the lock file, waiting for another writer. Returns false when it could not be taken in time or the
  * directory cannot be written; the write then goes ahead without it, which is what every write did before.
@@ -162,32 +174,66 @@ function acquire(lock: string): boolean {
   for (;;) {
     try {
       mkdirSync(dirname(lock), { recursive: true });
-      closeSync(openSync(lock, "wx", 0o600));
+      const fd = openSync(lock, "wx", 0o600);
+      try {
+        writeSync(fd, lockToken);
+      } finally {
+        closeSync(fd);
+      }
       return true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        console.error(`[bank] cannot take the lock ${lock}, writing without it: ${(err as Error).message}`);
+        return false;
+      }
     }
-    if (Date.now() >= deadline) return false;
     try {
-      if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+      if (abandoned(lock)) {
         rmSync(lock, { force: true });
         continue;
       }
     } catch {
-      continue; // released between the two calls
+      // released between the calls, or not readable: try again until the deadline
+    }
+    if (Date.now() >= deadline) {
+      console.error(`[bank] the lock ${lock} was not released in ${LOCK_WAIT_MS} ms, writing without it`);
+      return false;
     }
     sleep(15);
   }
 }
 
-/** A command run as root beside the server (docker exec) must not leave a state file the server's own user cannot open. */
-function keepOwner(tmp: string, target: string): void {
-  if (process.getuid?.() !== 0) return;
+/** Gives the lock back, if it is still this process's own. Never fails: the write it guarded is already done. */
+function release(lock: string): void {
   try {
-    const { uid, gid } = statSync(target);
-    if (uid !== 0) chownSync(tmp, uid, gid);
+    if (readFileSync(lock, "utf8") === lockToken) rmSync(lock, { force: true });
   } catch {
-    // no earlier file: nothing to match
+    // already gone
+  }
+}
+
+/**
+ * Writes a new file that did not exist before and returns once it is complete. A command run as root beside the
+ * server (docker exec) must not leave a state file the server's own user cannot open, so the new file is given the
+ * owner of the one it replaces. That is done on the open file, never by name: the directory belongs to the
+ * server's user, and a name there could be swapped for a link between two calls. If the owner cannot be set the
+ * write fails, rather than replace the state with a file the server cannot read.
+ */
+function writeNew(tmp: string, text: string, target: string): void {
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    writeSync(fd, text);
+    if (process.getuid?.() === 0) {
+      let owner: { uid: number; gid: number } | undefined;
+      try {
+        owner = statSync(target);
+      } catch {
+        // no earlier file: nothing to match
+      }
+      if (owner && owner.uid !== 0) fchownSync(fd, owner.uid, owner.gid);
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -198,6 +244,8 @@ export class Store {
   private stamp: string | undefined;
   /** Above zero while this process holds the lock file. */
   private depth = 0;
+  /** The version of the file that last failed to read, so the failure is logged once. */
+  private unreadable: string | undefined;
 
   constructor(path = join(config.dataDir, "bank.json")) {
     this.path = path;
@@ -220,26 +268,33 @@ export class Store {
     return this.current;
   }
 
-  /** Picks up what another process wrote. A missing or unreadable file changes nothing: memory is kept. */
-  private refresh(always = false): void {
+  /**
+   * Picks up what another process wrote. A missing file changes nothing: memory is kept. Nor does an unreadable
+   * one for a read, which is tried again on the next read. A write (`forWrite`) refuses to go ahead instead: it
+   * would replace a file this process could not read, and with it whatever another process stored there, such as
+   * a revoked sign-in.
+   */
+  private refresh(forWrite = false): void {
     // Inside an update the callback's own changes are not on disk yet; reloading would throw them away.
-    if (this.depth > (always ? 1 : 0)) return;
+    if (this.depth > (forWrite ? 1 : 0)) return;
     const stamp = stampOf(this.path);
-    if (stamp === undefined || (!always && stamp === this.stamp)) return;
+    if (stamp === undefined || (!forWrite && stamp === this.stamp)) return;
     try {
       this.current = parse(readFileSync(this.path, "utf8"));
+      this.stamp = stamp;
+      this.unreadable = undefined;
     } catch (err) {
-      if (stamp !== this.stamp) console.error(`[bank] cannot read state file ${this.path}, keeping the state in memory: ${(err as Error).message}`);
+      if (this.unreadable !== stamp) console.error(`[bank] cannot read state file ${this.path}: ${(err as Error).message}`);
+      this.unreadable = stamp;
+      if (forWrite) throw new Error(`The state file ${this.path} cannot be read (${(err as Error).message}), so nothing was written.`);
     }
-    this.stamp = stamp;
   }
 
   save(): void {
     const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       mkdirSync(dirname(this.path), { recursive: true });
-      writeFileSync(tmp, JSON.stringify(this.current, null, 2), { mode: 0o600 });
-      keepOwner(tmp, this.path);
+      writeNew(tmp, JSON.stringify(this.current, null, 2), this.path);
       renameSync(tmp, this.path);
       this.stamp = stampOf(this.path);
     } catch (err) {
@@ -251,7 +306,8 @@ export class Store {
 
   /** Mutate under a callback and persist once. The callback sees the state as it is on disk, not as it was read earlier. */
   update<T>(fn: (d: StoreData) => T): T {
-    const locked = this.depth === 0 && acquire(`${this.path}.lock`);
+    const lock = `${this.path}.lock`;
+    const locked = this.depth === 0 && acquire(lock);
     this.depth += 1;
     try {
       this.refresh(true);
@@ -261,7 +317,7 @@ export class Store {
       return result;
     } finally {
       this.depth -= 1;
-      if (locked) rmSync(`${this.path}.lock`, { force: true });
+      if (locked) release(lock);
     }
   }
 

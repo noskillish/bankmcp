@@ -103,8 +103,8 @@ export class EnableBankingError extends Error {
     } catch {
       // not JSON: no code
     }
-    const seconds = Number(retryAfter);
-    if (retryAfter && Number.isFinite(seconds) && seconds >= 0) this.retryAfterSeconds = seconds;
+    // Whole seconds only, and at most a week: anything else is not a wait anyone should be told to plan for.
+    if (retryAfter && /^\d{1,6}$/.test(retryAfter.trim()) && Number(retryAfter) <= 7 * 86_400) this.retryAfterSeconds = Number(retryAfter);
   }
   /** True when Enable Banking refuses because the application has not been activated yet. */
   get applicationInactive(): boolean {

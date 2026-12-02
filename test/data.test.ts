@@ -45,6 +45,15 @@ test("a debit the bank already sends as negative stays negative", () => {
   assert.equal(t.amount, -70);
 });
 
+test("a debit is money out whatever its sign; a credit is left as the bank sent it", () => {
+  const amount = (value: string, indicator: "CRDT" | "DBIT") =>
+    simplifyTransaction({ entry_reference: "x", transaction_amount: { amount: value, currency: "EUR" }, credit_debit_indicator: indicator, status: "BOOK", booking_date: "2026-10-20" }).amount;
+  assert.equal(amount("70.00", "DBIT"), -70);
+  assert.equal(amount("-70.00", "DBIT"), -70);
+  assert.equal(amount("70.00", "CRDT"), 70);
+  assert.equal(amount("-70.00", "CRDT"), -70, "unchanged from before the debit fix");
+});
+
 test("booked prefers CLBD, then ITBD; available is XPCD", () => {
   const b = simplifyBalances([
     { balance_type: "XPCD", balance_amount: { amount: "1500.00", currency: "DKK" } },

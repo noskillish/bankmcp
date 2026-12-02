@@ -13,7 +13,7 @@ import { config } from "./config.ts";
 import { maxAttestableBalance } from "./attestation.ts";
 import { loginPage } from "./pages.ts";
 export { loginPage, shell as page } from "./pages.ts";
-import type { Store, OAuthClient } from "./store.ts";
+import type { Store, StoreData, OAuthClient } from "./store.ts";
 
 const ACCESS_TTL = 60 * 60; // 1 hour
 const REFRESH_TTL = 90 * 24 * 60 * 60; // 90 days
@@ -91,15 +91,21 @@ export interface ClientSummary {
   signed_in_until?: string;
 }
 
-/** The registered clients and what each can currently do. For the operator at the command line. */
+/**
+ * Every client that is registered or still holds a token, and what each can currently do. For the operator at the
+ * command line. A registration can be dropped while its tokens live on (the server keeps the last twenty), so
+ * token holders are listed whether or not they are still registered.
+ */
 export function listClients(store: Store, t = now()): ClientSummary[] {
   const d = store.data;
-  return Object.values(d.oauth.clients).map((c) => {
-    const live = Object.values(d.oauth.tokens).filter((x) => x.client_id === c.client_id && x.expires >= t);
+  const ids = new Set([...Object.keys(d.oauth.clients), ...Object.values(d.oauth.tokens).filter((x) => x.expires >= t).map((x) => x.client_id)]);
+  return [...ids].map((id) => {
+    const c = Object.hasOwn(d.oauth.clients, id) ? d.oauth.clients[id] : undefined;
+    const live = Object.values(d.oauth.tokens).filter((x) => x.client_id === id && x.expires >= t);
     return {
-      client_id: c.client_id,
-      name: c.client_name,
-      registered: c.client_id_issued_at ? new Date(c.client_id_issued_at * 1000).toISOString().slice(0, 10) : undefined,
+      client_id: id,
+      name: c ? c.client_name : "(registration removed)",
+      registered: c?.client_id_issued_at ? new Date(c.client_id_issued_at * 1000).toISOString().slice(0, 10) : undefined,
       access: !live.length ? "nothing" : live.every((x) => attestOnly(x.scopes)) ? "attestation only" : "all accounts",
       signed_in_until: live.length ? new Date(Math.max(...live.map((x) => x.expires)) * 1000).toISOString().slice(0, 10) : undefined,
     };
@@ -109,12 +115,14 @@ export function listClients(store: Store, t = now()): ClientSummary[] {
 /**
  * Signs one client out for good: its tokens, any unspent authorization code and its registration are removed.
  * Everyone else stays signed in, which changing the password would not allow. A running server follows the state
- * file, so this takes effect on its next request. Returns false when there is no such client.
+ * file, so this takes effect on its next request. Returns false when nothing is stored under that id.
  */
 export function revokeClient(store: Store, clientId: string): boolean {
-  if (!Object.hasOwn(store.data.oauth.clients, clientId)) return false;
+  const known = (d: StoreData) =>
+    Object.hasOwn(d.oauth.clients, clientId) || Object.values(d.oauth.tokens).some((v) => v.client_id === clientId) || Object.values(d.oauth.codes).some((v) => v.client_id === clientId);
+  if (!known(store.data)) return false;
   return store.update((d) => {
-    if (!Object.hasOwn(d.oauth.clients, clientId)) return false;
+    if (!known(d)) return false;
     delete d.oauth.clients[clientId];
     for (const [k, v] of Object.entries(d.oauth.tokens)) if (v.client_id === clientId) delete d.oauth.tokens[k];
     for (const [k, v] of Object.entries(d.oauth.codes)) if (v.client_id === clientId) delete d.oauth.codes[k];
@@ -174,9 +182,15 @@ export class SingleUserProvider implements OAuthServerProvider {
           client_id_issued_at: incoming.client_id_issued_at ?? now(),
         };
         store.update((d) => {
-          // Keep the store small: a connector re-registers when it is re-added.
+          // Keep the store small: a connector re-registers when it is re-added. Registering needs no password,
+          // so registrations nobody signed in with go first, oldest first. Otherwise anyone could register
+          // twenty times and push the owner's own assistant out.
           const ids = Object.keys(d.oauth.clients);
-          if (ids.length > 20) for (const id of ids.slice(0, ids.length - 20)) delete d.oauth.clients[id];
+          if (ids.length > 20) {
+            const signedIn = new Set(Object.values(d.oauth.tokens).filter((t) => t.expires >= now()).map((t) => t.client_id));
+            const order = [...ids.filter((id) => !signedIn.has(id)), ...ids.filter((id) => signedIn.has(id))];
+            for (const id of order.slice(0, ids.length - 20)) delete d.oauth.clients[id];
+          }
           d.oauth.clients[full.client_id] = full;
         });
         return full as OAuthClientInformationFull;

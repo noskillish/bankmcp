@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -161,4 +161,41 @@ test("names that live on every object are not mistaken for stored records", () =
     assert.equal(s.session(name), undefined, `session ${name}`);
     assert.equal(s.deleteWatch(name), false, `watch ${name}`);
   }
+});
+
+test("a write refuses to replace a state file it cannot read, and carries on once the file is good again", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const s = new Store(path);
+  s.addSession(session("s1", "u1", "h1"));
+  const good = readFileSync(path, "utf8");
+  writeFileSync(path, "{ not json");
+  assert.throws(() => s.addPendingAuth(pending("st")), /cannot be read .* nothing was written/);
+  assert.equal(readFileSync(path, "utf8"), "{ not json", "the file is left as it was found");
+  assert.equal(existsSync(`${path}.lock`), false);
+  assert.equal(s.accounts().length, 1, "reads carry on from memory meanwhile");
+  writeFileSync(path, good);
+  s.addPendingAuth(pending("st"));
+  assert.equal(new Store(path).takePendingAuth("st")?.bank.name, "B");
+});
+
+test("a lock dated in the future is taken over like an old one", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const s = new Store(path);
+  writeFileSync(`${path}.lock`, "");
+  const ahead = new Date(Date.now() + 3_600_000);
+  utimesSync(`${path}.lock`, ahead, ahead);
+  const started = Date.now();
+  s.addPendingAuth(pending("st"));
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("a write gives back only its own lock", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bank-")), "store.json");
+  const s = new Store(path);
+  s.update(() => {
+    // Another process took the lock over while this one was writing.
+    writeFileSync(`${path}.lock`, "4242 someone-else");
+  });
+  assert.equal(readFileSync(`${path}.lock`, "utf8"), "4242 someone-else");
 });
