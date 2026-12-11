@@ -107,6 +107,24 @@ fly deploy
 uses [render.yaml](render.yaml). Render's persistent disks need a paid
 instance.
 
+**Floo:** [Floo](https://getfloo.com) runs production web apps that your
+agent deploys and manages through its MCP server. Connect your agent to
+`https://api.getfloo.com/mcp` (OAuth, or `Authorization: Bearer` with your
+Floo API key; see the [Floo MCP docs](https://getfloo.com/docs/guides/mcp))
+and ask it to deploy this repo's [Dockerfile](Dockerfile) as a single
+instance with:
+
+- persistent storage mounted at `/data`, with `DATA_DIR=/data`, so
+  consents, watches and OAuth tokens survive redeploys;
+- `PORT=8080`, a public https address, and a health check on `/healthz`;
+- `BASE_URL` set to that public https address. Unlike Railway, Fly.io and
+  Render, the server cannot learn its own address on Floo, and Enable
+  Banking only accepts an https redirect URL.
+
+Keep it to one instance: state is one file in `/data` and the watcher polls
+in the background. Then open the address and continue with the setup page
+below.
+
 **Docker on your own box:**
 
 ```bash

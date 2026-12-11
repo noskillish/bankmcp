@@ -1,6 +1,6 @@
 ---
 name: deploy
-description: Deploy BankMCP™ to a small server so it works in claude.ai and on the phone: Railway or Fly.io, volume, domain, setup page, connector. Use when the user says "deploy bankmcp", "host it", "/deploy", "use it on my phone", or "add it to claude.ai".
+description: Deploy BankMCP™ to a small server so it works in claude.ai and on the phone: Railway, Fly.io or Floo, volume, domain, setup page, connector. Use when the user says "deploy bankmcp", "host it", "/deploy", "use it on my phone", or "add it to claude.ai".
 ---
 
 # Deploy BankMCP™ to a server
@@ -9,7 +9,7 @@ Guide one person through a hosted deployment. Prefer Railway unless the user nam
 
 ## 1. Choose the host
 
-Ask which they have: Railway, Fly.io, Render, or their own box with Docker. If none, recommend Railway (https://railway.com) and wait until they have an account.
+Ask which they have: Railway, Fly.io, Render, Floo, or their own box with Docker. If none, recommend Railway (https://railway.com) and wait until they have an account.
 
 ## 2. Railway
 
@@ -26,9 +26,9 @@ Otherwise, in the Railway dashboard: New Project, Deploy from GitHub repo `noski
 
 Report the public address. No variables are needed; the server detects its own address on Railway.
 
-## 3. Fly.io or Docker
+## 3. Fly.io, Floo, or Docker
 
-Fly: from a clone of the repo, `fly launch --copy-config --no-deploy` (the repo's `fly.toml` already mounts `/data` and checks `/healthz`), `fly volumes create data --size 1`, `fly deploy`. Render: the Deploy to Render button in the README uses `render.yaml`; a persistent disk needs a paid instance. Docker: `docker run -d --name bankmcp --restart unless-stopped -p 8080:8080 -v bankmcp-data:/data ghcr.io/noskillish/bankmcp:latest` (or `docker compose up -d` from a clone), then a TLS proxy in front and `BASE_URL` set to the public https address.
+Fly: from a clone of the repo, `fly launch --copy-config --no-deploy` (the repo's `fly.toml` already mounts `/data` and checks `/healthz`), `fly volumes create data --size 1`, `fly deploy`. Render: the Deploy to Render button in the README uses `render.yaml`; a persistent disk needs a paid instance. Floo: connect to Floo's MCP server at `https://api.getfloo.com/mcp` (OAuth, or `Authorization: Bearer` with the user's Floo API key in `FLOO_KEY`; docs at https://getfloo.com/docs/guides/mcp) and deploy this repo's `Dockerfile` as a single instance with persistent storage mounted at `/data`, `DATA_DIR=/data`, `PORT=8080`, a health check on `/healthz`, and a public https address. Set `BASE_URL` to that address: the server cannot learn its own address on Floo the way it does on Railway, Fly.io or Render. Keep it to one instance, since state is one file in `/data` and the watcher polls in the background. Docker: `docker run -d --name bankmcp --restart unless-stopped -p 8080:8080 -v bankmcp-data:/data ghcr.io/noskillish/bankmcp:latest` (or `docker compose up -d` from a clone), then a TLS proxy in front and `BASE_URL` set to the public https address.
 
 ## 4. Setup page
 
