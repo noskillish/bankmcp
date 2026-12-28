@@ -628,7 +628,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
         account: z.string().describe("Account uid or label"),
         type: z.enum(["balance_below", "balance_above", "large_debit", "credit_matching", "debit_matching", "credit_missing_by"]),
         amount: z.number().optional().describe("Threshold for balance_* and large_debit"),
-        match: z.string().optional().describe("Text to look for in counterparty/description"),
+        match: z.string().optional().describe("Text to look for in counterparty/description; matches whole words, like search_transactions"),
         min_amount: z.number().optional().describe("Minimum amount for *_matching and credit_missing_by"),
         by_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Deadline for credit_missing_by"),
         note: z.string().optional().describe("Shown in the notification, e.g. 'Invoice 2024-17 from Acme'"),

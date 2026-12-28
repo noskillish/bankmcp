@@ -5,7 +5,7 @@
 import { config } from "./config.ts";
 import { eb, EnableBankingError, sessionLost } from "./enablebanking.ts";
 import { store, type StoredAccount, type Watch } from "./store.ts";
-import { daysLeft, isoDate, simplifyBalances, simplifyTransactions, type SimpleTransaction } from "./data.ts";
+import { daysLeft, isoDate, matchesQuery, simplifyBalances, simplifyTransactions, type SimpleTransaction } from "./data.ts";
 
 export interface WatchEvent {
   watch_id: string;
@@ -25,7 +25,6 @@ export interface WatchRun {
 const log = (msg: string, extra?: unknown) => console.error(`[watcher ${new Date().toISOString()}] ${msg}`, extra ?? "");
 
 const fmt = (n: number, ccy: string) => `${n.toLocaleString("en-US", { maximumFractionDigits: 0 })} ${ccy}`;
-const matches = (t: SimpleTransaction, needle: string) => `${t.counterparty ?? ""} ${t.description ?? ""}`.toLowerCase().includes(needle.toLowerCase());
 
 export async function runWatches(opts: { force?: boolean } = {}): Promise<WatchRun> {
   const s = store();
@@ -124,14 +123,14 @@ export function evaluate(account: StoredAccount, watches: Watch[], booked: numbe
       case "credit_matching":
       case "debit_matching": {
         const sign = r.type === "credit_matching" ? 1 : -1;
-        const hits = txs.filter((t) => Math.sign(t.amount) === sign && Math.abs(t.amount) >= (r.min_amount ?? 0) && matches(t, r.match) && !w.seen.includes(t.id));
+        const hits = txs.filter((t) => Math.sign(t.amount) === sign && Math.abs(t.amount) >= (r.min_amount ?? 0) && matchesQuery(t, r.match) && !w.seen.includes(t.id));
         for (const t of hits)
           fire(`${name}: ${sign > 0 ? "received" : "paid"} ${fmt(Math.abs(t.amount), ccy)} ${sign > 0 ? "from" : "to"} ${t.counterparty ?? t.description ?? r.match} on ${t.date}.`, t, [t.id]);
         break;
       }
       case "credit_missing_by": {
         const since = w.created.slice(0, 10);
-        const arrived = txs.find((t) => t.amount >= (r.min_amount ?? 0.01) && matches(t, r.match) && t.date >= since);
+        const arrived = txs.find((t) => t.amount >= (r.min_amount ?? 0.01) && matchesQuery(t, r.match) && t.date >= since);
         if (arrived) {
           fire(`${name}: the payment you were waiting for arrived: ${fmt(arrived.amount, ccy)} from ${arrived.counterparty ?? r.match} on ${arrived.date}.`, arrived, [arrived.id]);
           w.active = false;
