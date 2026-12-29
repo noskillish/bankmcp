@@ -79,6 +79,35 @@ test("registration waits for a brand-new account's Control Panel profile and rep
   assert.equal((done as { visible?: boolean }).visible, true);
 });
 
+test("a sign-in that returns no token stops before registering and points to the manual path", async () => {
+  for (const [answer, expected] of [
+    [{ mfaPendingCredential: "pending", localId: "uid-1" }, /has two-factor authentication turned on.*by hand/],
+    [{ localId: "uid-1" }, /did not finish signing you in.*two-factor.*by hand/],
+  ] as const) {
+    _resetPending();
+    let registered = 0;
+    const d = {
+      ...deps,
+      completeSignIn: async () => answer,
+      registerApplication: async () => { registered += 1; return { app_id: "never" }; },
+    };
+    await startRegistration({ email: "me@example.com" }, "https://h.example", d);
+    const state = new URL((calls.link!.at(-1) as [string, string])[1]).searchParams.get("state")!;
+    const done = await finishRegistration({ state, oobCode: "good" }, "https://h.example", d);
+    assert.match((done as { error: string }).error, expected);
+    assert.equal(registered, 0);
+  }
+});
+
+test("a refused registration mentions the terms, two-factor authentication and the manual path", async () => {
+  _resetPending();
+  const d = { ...deps, registerApplication: async () => { throw new ControlPanelError(401, "Unauthorized"); } };
+  await startRegistration({ email: "me@example.com" }, "https://h.example", d);
+  const state = new URL((calls.link!.at(-1) as [string, string])[1]).searchParams.get("state")!;
+  const done = await finishRegistration({ state, oobCode: "good" }, "https://h.example", d);
+  assert.match((done as { error: string }).error, /accept Enable Banking's terms.*two-factor.*by hand/);
+});
+
 test("a pasted email link yields the sign-in code however it is wrapped", () => {
   assert.equal(parseSignInLink("https://enablebanking.com/cp/auth?mode=signIn&oobCode=AbC-123_x&continueUrl=http%3A%2F%2Flocalhost%3A8080%2Fsetup%2Fcomplete%3Fstate%3Ds1").oobCode, "AbC-123_x");
   assert.equal(parseSignInLink("https://enablebanking.com/cp/auth?mode=signIn&oobCode=AbC-123_x&continueUrl=http%3A%2F%2Flocalhost%3A8080%2Fsetup%2Fcomplete%3Fstate%3Ds1").state, "s1");
