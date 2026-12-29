@@ -125,6 +125,15 @@ export function matchesQuery(t: SimpleTransaction, query: string): boolean {
   return false;
 }
 
+/** What a watch looks for. Text with a digit in it, such as an invoice number, must match as a whole token, so
+ * "1044" does not fire on "21044". Other text matches anywhere, so "acme" finds "ACMECORP" and "løn" finds
+ * "Lønoverførsel": a watch that misses is silent, or reports a payment as missing. */
+export function matchesWatch(t: SimpleTransaction, text: string): boolean {
+  if (/\p{N}/u.test(text)) return matchesQuery(t, text);
+  const needle = text.trim().toLowerCase();
+  return needle !== "" && [t.counterparty, t.description].some((field) => field?.toLowerCase().includes(needle));
+}
+
 export interface AccountTransaction extends SimpleTransaction {
   account_uid: string;
 }

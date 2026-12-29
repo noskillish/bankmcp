@@ -289,6 +289,10 @@ bank either way; that part is regulated and unavoidable.
   (`ALLOWED_REDIRECT_HOSTS`), which stops a phishing link from routing your sign-in to
   another site. Using a client not on the list? Add its domain. The sign-in page also names the host you will
   be sent back to.
+- Until setup is finished there is no password, so whoever can reach the
+  address can complete it: finish setup right after starting the server. The
+  setup forms are refused when a browser says they were sent from another
+  website.
 - Notifications go to one destination only: the `NOTIFY_WEBHOOK_URL` the
   operator sets on the host, and it must be https. A watch cannot name its own
   webhook, so a client or an assistant that has been talked into it cannot
