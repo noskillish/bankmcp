@@ -113,6 +113,14 @@ export function failedPage(message: string): string {
   return shell("Bank not connected", `<p class="error">${esc(message)}</p><p class="muted">Go back to your assistant and start again.</p>`, { kind: "error", pill: "Not connected" });
 }
 
+export function setupRefusedPage(baseUrl: string): string {
+  return shell(
+    "Setup form refused",
+    `<p class="error">This form was not sent from this server's own setup page. Nothing was changed.</p><p class="muted">To set up the server, open <a href="${esc(baseUrl)}">${esc(baseUrl)}</a>.</p>`,
+    { kind: "error", pill: "Refused" },
+  );
+}
+
 export function returningPage(url: string): string {
   const host = new URL(url).host;
   return shell(

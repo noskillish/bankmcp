@@ -1,6 +1,7 @@
 // First-run setup: takes the application id, the key file and a password,
 // validates them and stores them in the data directory. Only reachable while
 // the server has no working configuration.
+import type { IncomingHttpHeaders } from "node:http";
 import { createPrivateKey } from "node:crypto";
 import { config, looksLikeUuid, saveKeyFile, saveSettings } from "./config.ts";
 import { hashPassword } from "./auth.ts";
@@ -17,6 +18,24 @@ export interface SetupInput {
 export function setupAvailable(): boolean {
   const hasPassword = config.localMode || Boolean(config.adminPasswordHash || config.adminPassword);
   return !config.lockedByEnv && !(config.appId && (config.privateKey || config.privateKeyPath) && hasPassword);
+}
+
+/**
+ * True when a browser says a form was submitted from a page that is not this server's own. Browsers set these
+ * headers themselves; a page cannot change them. Requests with neither header do not come from a browser form
+ * (curl, scripts) and pass.
+ */
+export function fromAnotherSite(headers: IncomingHttpHeaders, baseUrl: string): boolean {
+  // "none" is the person's own action, such as a reload. "same-site" is refused: every port on localhost counts as one site.
+  const site = headers["sec-fetch-site"];
+  if (site !== undefined) return site !== "same-origin" && site !== "none";
+  // Older browsers, and plain http on a local network, where Sec-Fetch-Site is not sent.
+  const { origin, host } = headers;
+  if (origin === undefined) return false;
+  if (!URL.canParse(origin)) return true; // "null": a sandboxed page, or one that hides where it is
+  // Hosts only: a proxy in front may have ended TLS, or passed on its own Host.
+  const from = new URL(origin).host;
+  return from !== host?.toLowerCase() && from !== new URL(baseUrl).host;
 }
 
 export type Verify = (appId: string, pem: string) => Promise<Application>;

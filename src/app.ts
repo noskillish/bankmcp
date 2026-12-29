@@ -9,8 +9,8 @@ import { config, isConfigured, setupProblems } from "./config.ts";
 import { eb, EnableBankingError } from "./enablebanking.ts";
 import { store } from "./store.ts";
 import { attestOnly, SCOPE_ATTEST, SCOPE_READ, SingleUserProvider } from "./auth.ts";
-import { connectedPage, failedPage, privacyPage, returningPage, setupPage, signedInPage, welcomePage, checkEmailPage, signInFailedPage, statusPage, termsPage } from "./pages.ts";
-import { applyPassword, applySetup, setupAvailable } from "./setup.ts";
+import { connectedPage, failedPage, privacyPage, returningPage, setupPage, setupRefusedPage, signedInPage, welcomePage, checkEmailPage, signInFailedPage, statusPage, termsPage } from "./pages.ts";
+import { applyPassword, applySetup, fromAnotherSite, setupAvailable } from "./setup.ts";
 import { finishRegistration, pendingEmail, registeredButUnfinished, startRegistration } from "./register.ts";
 import { createServer, VERSION } from "./mcp.ts";
 import { startWatcher } from "./watcher.ts";
@@ -31,7 +31,9 @@ export function createApp(opts: AppOptions) {
     res.set({
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
+      // Nothing is sent to other sites. Not "no-referrer": with that, browsers label this server's own forms
+      // "Origin: null", and the setup forms could not be told from another site's.
+      "Referrer-Policy": "same-origin",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     });
     next();
@@ -98,8 +100,17 @@ export function createApp(opts: AppOptions) {
     res.set("Content-Security-Policy", setupCsp).type("html").send(statusPage({ problems, mcpUrl: mcpUrl.href, callbackUrl }));
   });
 
+  // Setup has no password yet, so its forms are only accepted from this server's own pages. Runs before the
+  // body is read. Not on GET /setup/complete: that is the emailed link, which arrives from outside by design
+  // and carries a one-time state.
+  const ownFormsOnly: express.RequestHandler = (req, res, next) => {
+    if (!fromAnotherSite(req.headers, config.baseUrl)) return void next();
+    log(`refused ${req.path}: the form was sent from another website`);
+    res.status(403).type("html").send(setupRefusedPage(config.baseUrl));
+  };
+
   // "Register for me": Enable Banking mails the sign-in link; the link returns to /setup/complete.
-  app.post("/setup/register", express.urlencoded({ extended: false, limit: "16kb" }), async (req, res) => {
+  app.post("/setup/register", ownFormsOnly, express.urlencoded({ extended: false, limit: "16kb" }), async (req, res) => {
     if (!setupAvailable()) return void res.status(404).type("html").send(failedPage("Setup is already complete."));
     const body = req.body as Record<string, string | undefined>;
     const result = await startRegistration(body, config.baseUrl);
@@ -129,12 +140,12 @@ export function createApp(opts: AppOptions) {
     const q = req.query as Record<string, string | undefined>;
     await complete({ state: q.state, oobCode: q.oobCode }, res);
   });
-  app.post("/setup/complete", express.urlencoded({ extended: false, limit: "16kb" }), async (req, res) => {
+  app.post("/setup/complete", ownFormsOnly, express.urlencoded({ extended: false, limit: "16kb" }), async (req, res) => {
     if (!setupAvailable()) return void res.status(404).type("html").send(failedPage("Setup is already complete."));
     await complete({ link: String((req.body as Record<string, string | undefined>).link ?? "") }, res);
   });
 
-  app.post("/setup", express.urlencoded({ extended: false, limit: "64kb" }), async (req, res) => {
+  app.post("/setup", ownFormsOnly, express.urlencoded({ extended: false, limit: "64kb" }), async (req, res) => {
     if (!setupAvailable()) return void res.status(404).type("html").send(failedPage("Setup is already complete."));
     const body = req.body as Record<string, string | undefined>;
     const registered = registeredButUnfinished();
