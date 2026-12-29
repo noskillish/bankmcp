@@ -8,13 +8,13 @@
     "url": "https://github.com/noskillish/bankmcp",
     "source": "github"
   },
-  "version": "0.1.16",
+  "version": "0.1.17",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "bankmcp",
-      "version": "0.1.16",
+      "version": "0.1.17",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
