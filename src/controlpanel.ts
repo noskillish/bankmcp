@@ -19,7 +19,10 @@ export class ControlPanelError extends Error {
 }
 
 export interface SignIn {
-  idToken: string;
+  /** Missing when the account needs a second factor: the sign-in is then only half done. */
+  idToken?: string;
+  /** Sent instead of a token when the account has two-factor authentication. */
+  mfaPendingCredential?: string;
   refreshToken?: string;
   localId?: string;
   email?: string;

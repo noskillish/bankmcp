@@ -32,6 +32,7 @@ export interface Registered {
 }
 
 const PENDING_TTL_MS = 30 * 60 * 1000;
+const BY_HAND = "Register the application by hand from the setup page instead.";
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // One registration at a time: the server has one owner.
@@ -146,6 +147,11 @@ export async function finishRegistration(query: { state?: string; oobCode?: stri
   let uid: string | undefined;
   try {
     const signIn = await deps.completeSignIn(p.email, query.oobCode);
+    if (!signIn.idToken) {
+      return signIn.mfaPendingCredential
+        ? { error: `Your Enable Banking account has two-factor authentication turned on, and automatic registration cannot complete that step. ${BY_HAND}` }
+        : { error: `Enable Banking accepted the sign-in link but did not finish signing you in. This can happen when the account has two-factor authentication turned on. ${BY_HAND}` };
+    }
     idToken = signIn.idToken;
     uid = signIn.localId;
   } catch (err) {
@@ -181,7 +187,7 @@ export async function finishRegistration(query: { state?: string; oobCode?: stri
       await (deps.sleep ?? wait)(1500);
     }
   } catch (err) {
-    if (err instanceof ControlPanelError && err.status === 401) return { error: "Enable Banking signed you in but refused to create the application. If this is a new account, accept Enable Banking's terms at enablebanking.com first, then try again." };
+    if (err instanceof ControlPanelError && err.status === 401) return { error: "Enable Banking signed you in but refused to create the application" + reason(err) + ". If this is a new account, accept Enable Banking's terms at enablebanking.com first, then try again. If you already accepted them, two-factor authentication on the account may be the cause. " + BY_HAND };
     if (err instanceof ControlPanelError) return { error: `Enable Banking answered ${err.status} when creating the application: ${err.body.slice(0, 160)}` };
     return { error: `Enable Banking could not be reached (${(err as Error).message}). Try the link again in a moment.` };
   } finally {
